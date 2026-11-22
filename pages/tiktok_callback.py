@@ -80,12 +80,22 @@ auth_guard.gate(roles=(auth_guard.ROLE_OWNER,))
 # immediately (so a refresh or a shared/bookmarked URL can't replay it),
 # and never display it or keep it anywhere but this local variable.
 _code = st.query_params.get("code", "")
+_awaiting_step_up = None
 if _code:
     st.query_params.clear()
+if _code or auth_guard.oauth_pending("tiktok"):
     with st.spinner("Menukar authorization code dengan token TikTok Shop..."):
         try:
+            # OWNER PIN sessions: the code waits server-side (<= 5 min) until a single-use
+            # step-up grant exists; legacy OWNER sessions pass straight through (unchanged).
+            _code, _ = auth_guard.oauth_authorize("tiktok", _code)
             _summary = tiktok_auth.handle_oauth_callback(_code)
             st.session_state[RESULT_KEY] = {"ok": True, "summary": _summary}
+        except auth_guard.OAuthAwaitingStepUp as e:
+            _awaiting_step_up = str(e)
+        except auth_guard.AuthError as e:
+            # Step-up missing/expired/invalid (or session no longer valid): nothing was exchanged.
+            st.session_state[RESULT_KEY] = {"ok": False, "message": f"Koneksi TikTok ditolak: {e}"}
         except tiktok_auth.TikTokAuthError as e:
             # TikTokAuthError messages are display-safe by construction.
             st.session_state[RESULT_KEY] = {"ok": False, "message": str(e)}
@@ -97,6 +107,11 @@ if _code:
                 "message": f"Unexpected error during TikTok authorization ({type(e).__name__}).",
             }
     _code = None
+
+if _awaiting_step_up:
+    st.info(f"🔐 {_awaiting_step_up}")
+    import owner_security_ui
+    owner_security_ui.render_step_up_form(st)
 
 # ---- Render status ------------------------------------------------------
 _result = st.session_state.get(RESULT_KEY)

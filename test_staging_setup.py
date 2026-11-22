@@ -24,6 +24,8 @@ sys.path.insert(0, REPO)
 import test_packer_sql as tps  # noqa: E402
 
 STAGING = open(os.path.join(REPO, "supabase_staging_setup.sql")).read()
+OWNER = open(os.path.join(REPO, "supabase_owner_pin_setup.sql")).read()
+TOTP = open(os.path.join(REPO, "supabase_owner_totp_setup.sql")).read()
 AUTH = open(os.path.join(REPO, "supabase_auth_setup.sql")).read()
 APP_SRC = open(os.path.join(REPO, "app.py")).read()
 SA_SRC = open(os.path.join(REPO, "shopee_auth.py")).read()
@@ -95,14 +97,14 @@ def test_upsert_conflict_targets_have_unique_constraints():
 def test_rls_enabled_on_every_sensitive_table():
     rows = q("select relname, relrowsecurity from pg_class where relnamespace='public'::regnamespace and relkind='r'")
     got = {r["relname"]: r["relrowsecurity"] for r in rows}
-    for t in ("shopee_tokens", "packed_orders", "packed_snapshot_items", "profiles", "packer_accounts"):
+    for t in ("shopee_tokens", "packed_orders", "packed_snapshot_items", "profiles", "packer_accounts", "owner_accounts", "owner_audit_log"):
         assert got.get(t) is True, t
     assert q("select count(*) c from pg_policies where schemaname='public'")[0]["c"] == 0
 
 
 def test_anon_and_authenticated_have_no_access_to_any_table():
     for role in ("anon", "authenticated"):
-        for t in ("shopee_tokens", "packed_orders", "packed_snapshot_items", "profiles", "packer_accounts"):
+        for t in ("shopee_tokens", "packed_orders", "packed_snapshot_items", "profiles", "packer_accounts", "owner_accounts", "owner_audit_log"):
             expect_error(f"select * from public.{t}", role=role, contains="permission denied")
         expect_error("insert into public.packed_orders(shop_id,order_number) values (1,'x')", role=role, contains="permission denied")
         expect_error("insert into public.shopee_tokens(shop_id) values (1)", role=role, contains="permission denied")
@@ -125,6 +127,9 @@ def test_service_role_gets_only_the_granted_privileges():
     expect_error("update public.packed_orders set packed_at = now()", role="service_role", contains="permission denied")
     expect_error("delete from public.shopee_tokens", role="service_role", contains="permission denied")
     expect_error("select pin_hash from public.packer_accounts", role="service_role", contains="permission denied")
+    expect_error("select pin_hash from public.owner_accounts", role="service_role", contains="permission denied")
+    expect_error("delete from public.owner_audit_log", role="service_role", contains="permission denied")
+    expect_error("update public.owner_audit_log set action='unlock'", role="service_role", contains="permission denied")
 
 
 def test_service_role_has_select_only_on_profiles():
@@ -142,6 +147,30 @@ def test_service_role_has_select_only_on_profiles():
     q("select user_id,email,role,is_active from public.profiles", role="service_role")        # the app's read still works
     # the column set the app actually selects is covered by the table-level SELECT
     assert 'select("user_id,email,role,is_active")' in open(os.path.join(REPO, "auth_guard.py")).read()
+
+
+def test_owner_part_is_verbatim_copy_and_ordered_between_part2_and_part3():
+    assert OWNER.rstrip("\n") in STAGING
+    assert STAGING.index(AUTH) + len(AUTH) < STAGING.index(OWNER[:200]) < STAGING.index("grant select on public.profiles to service_role;")
+
+
+def test_totp_part_is_verbatim_copy_ordered_after_owner_part_and_before_part3():
+    assert TOTP.rstrip("\n") in STAGING
+    assert STAGING.index(OWNER.rstrip("\n")) + len(OWNER.rstrip("\n")) < STAGING.index(TOTP[:200]) \
+        < STAGING.index("grant select on public.profiles to service_role;")
+    for t in ("owner_recovery_codes",):
+        for role in ("anon", "authenticated"):
+            expect_error(f"select * from public.{t}", role=role, contains="permission denied")
+    expect_error("select code_hash from public.owner_recovery_codes", role="service_role", contains="permission denied")
+    expect_error("select totp_factor_id from public.owner_accounts", role="anon", contains="permission denied")
+    q("select totp_factor_id, totp_enrolled_at from public.owner_accounts", role="service_role")
+
+
+def test_totp_part_starts_with_the_prerequisite_guard_before_any_change():
+    body = TOTP[TOTP.index("-- STEP 0"):]
+    assert "PREREQUISITE MISSING" in body
+    first_change = min(i for i in (body.index("alter table"), body.index("create table"), body.index("create or replace function")))
+    assert body.index("PREREQUISITE MISSING") < first_change
 
 
 def test_part3_comes_after_the_verbatim_auth_part():
@@ -185,9 +214,13 @@ def test_guard_aborts_when_application_tables_already_hold_data_unless_overridde
 
 def test_guard_ignores_empty_or_missing_tables_and_never_drops_anything():
     forbidden = re.compile(r"\b(drop\s+table|truncate\s+table|delete\s+from)\b", re.I)
-    for line in STAGING.splitlines():
-        code = line.split("--")[0]
-        assert not forbidden.search(code), line
+    prune = re.search(r"create or replace function public\.owner_audit_prune\(.*?\nend \$\$;", STAGING, re.S).group(0)
+    # the recovery-code functions delete only from owner_recovery_codes (their own table, never an application table)
+    code_all = "\n".join(l.split("--")[0] for l in STAGING.replace(prune, "").splitlines())
+    assert set(re.findall(r"\bdelete\s+from\s+([\w.]+)", code_all, re.I)) == {"public.owner_recovery_codes"}
+    code_all = re.sub(r"\bdelete\s+from\s+public\.owner_recovery_codes\b", "", code_all, flags=re.I)
+    assert not forbidden.search(code_all), forbidden.search(code_all)
+    assert len(re.findall(r"\bdelete\s+from\b", prune, re.I)) == 1      # the one retention delete (floor-protected by trigger)
     assert "drop schema" not in STAGING.lower()
 
 

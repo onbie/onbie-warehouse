@@ -22,6 +22,16 @@ Two login paths, one session model
   every process, restart-proof). The raw PIN is never stored, logged or sent
   to Supabase; the app role cannot even read pin_hash (see
   supabase_auth_setup.sql).
+* OWNER PIN mode (OPTIONAL, OFF by default): when AUTH_OWNER_PIN_ENABLED is
+  true, OWNER = username + system-generated 6-digit PIN, verified by the
+  Postgres function public.owner_login() (supabase_owner_pin_setup.sql) with
+  HMAC-SHA256(OWNER_PIN_PEPPER, "onbie-owner-pin-v1:<username>:<pin>").
+  While the flag is on, the legacy email/password OWNER login is REFUSED (no
+  silent fallback), legacy OWNER sessions are dropped, OWNER_PIN_PEPPER is
+  mandatory and must differ from PIN_PEPPER and every Supabase key (fail
+  closed: only the OWNER login closes, PACKER login is unaffected), and OWNER PIN
+  logins are rate limited per source and globally.
+  While the flag is off, nothing here changes: the legacy path is untouched.
 * Authorization for both = rows read server-side with the service-role data
   client. Role is NEVER taken from anything the user can edit or from the
   browser.
@@ -63,11 +73,16 @@ VALID_ROLES = (ROLE_OWNER, ROLE_PACKER)
 
 PROFILES_TABLE = "profiles"          # OWNER accounts (Supabase Auth users)
 PACKER_TABLE = "packer_accounts"     # PACKER accounts (ID + PIN)
+OWNER_PIN_TABLE = "owner_accounts"   # OWNER accounts (username + PIN); only used when AUTH_OWNER_PIN_ENABLED
 SESSION_KEY = "_auth_user"
+STEP_UP_GRANT_KEY = "_owner_step_up_grant"   # single-use step-up grant (ids + timestamps only; see step_up.py)
+TOTP_ENROLL_KEY = "_owner_totp_enroll"       # half-finished TOTP enrolment (ids + timestamps only; see totp_enrollment.py)
+PENDING_OAUTH_KEY = "_owner_pending_oauth"   # OAuth code waiting for step-up (server-side only; see step_up.py)
 
 KIND_OWNER = "owner"
 KIND_PACKER = "packer"
-_KIND_ROLE = {KIND_OWNER: ROLE_OWNER, KIND_PACKER: ROLE_PACKER}
+KIND_OWNER_PIN = "owner_pin"
+_KIND_ROLE = {KIND_OWNER: ROLE_OWNER, KIND_PACKER: ROLE_PACKER, KIND_OWNER_PIN: ROLE_OWNER}
 
 # Secrets/env names. SUPABASE_URL / SUPABASE_KEY already exist (data client,
 # service-role). SUPABASE_ANON_KEY is used ONLY for OWNER sign-in; PIN_PEPPER
@@ -75,10 +90,38 @@ _KIND_ROLE = {KIND_OWNER: ROLE_OWNER, KIND_PACKER: ROLE_PACKER}
 REQUIRED_ENV = ("SUPABASE_URL", "SUPABASE_KEY", "SUPABASE_ANON_KEY", "PIN_PEPPER")
 MIN_PEPPER_LENGTH = 32
 
+# OWNER PIN mode (optional; see the module docstring). Not in REQUIRED_ENV:
+# with the flag off nothing about them is needed or checked.
+OWNER_PIN_FLAG = "AUTH_OWNER_PIN_ENABLED"
+OWNER_PIN_PEPPER_ENV = "OWNER_PIN_PEPPER"
+OWNER_RL_TRUST_ENV = "OWNER_RL_TRUST_FORWARDED"   # default OFF: X-Forwarded-For is unverified on Streamlit Cloud
+OPTIONAL_ENV = (OWNER_PIN_FLAG, OWNER_PIN_PEPPER_ENV, OWNER_RL_TRUST_ENV)
+_FLAG_TRUE = ("true", "1", "yes", "on")
+_FLAG_FALSE = ("", "false", "0", "no", "off")
+
 # Session policy
 REVALIDATE_SECONDS = 60            # re-read profiles (role / is_active) this often
 IDLE_TIMEOUT_SECONDS = 4 * 3600    # no user activity -> login again
 MAX_SESSION_SECONDS = 12 * 3600    # absolute session lifetime
+
+# OWNER PIN login soft limits (in-process, best effort: lost on restart, per
+# process). The ONLY durable, authoritative brute-force control is the
+# per-account lockout inside Postgres (owner_login: 5 / 10 / 15 failures); these
+# limits sit in front of it and are deliberately DoS-safe:
+#   * keyed by (source, username) - a burst can only ever block THAT pair, never
+#     every OWNER, never every source. The window (5 min) is not longer than the
+#     first Postgres lock (5 min), so this layer cannot lock anybody out for
+#     longer than the database already would.
+#   * no global hard block (an unauthenticated caller must not be able to switch
+#     OWNER login off for everybody);
+#   * a cap on concurrent owner_login calls protects the database (each
+#     verification is a bcrypt-12 hash) and fails fast with "busy" without
+#     touching any counter.
+# `source` is NOT trusted unless OWNER_RL_TRUST_FORWARDED=true (see _login_source).
+OWNER_RL_WINDOW_SECONDS = 5 * 60
+OWNER_RL_PAIR_MAX = 5              # failed attempts per (source, username) per window
+OWNER_RL_MAX_INFLIGHT = 4          # concurrent owner_login calls in this process
+OWNER_RL_MAX_PAIRS = 5000          # memory bound; beyond it new pairs are simply not tracked
 
 # In-process brute-force throttle for the OWNER email/password path ONLY.
 # It is best-effort (lost on restart, per process). The PACKER path does NOT
@@ -106,6 +149,14 @@ class NotAuthenticated(AuthError):
     """No valid login session."""
 
 
+class StepUpRequired(AuthError):
+    """A sensitive action needs a fresh step-up (Supabase Auth password + TOTP)."""
+
+
+class OAuthAwaitingStepUp(StepUpRequired):
+    """An OAuth authorization is stored server-side and waits for the OWNER's step-up."""
+
+
 class PermissionDenied(AuthError):
     """Logged in, but the role is not allowed to do this."""
 
@@ -126,7 +177,7 @@ def bridge_secrets():
     pattern as app.py). Missing secrets (or no secrets file) are skipped;
     check_config() then fails closed and names what is missing."""
     import streamlit as st
-    for name in REQUIRED_ENV:
+    for name in REQUIRED_ENV + OPTIONAL_ENV:
         try:
             value = str(st.secrets[name]).strip()
         except Exception:
@@ -174,6 +225,44 @@ def check_config():
         raise AuthConfigError(f"PIN_PEPPER terlalu pendek (minimal {MIN_PEPPER_LENGTH} karakter acak).")
     if env["PIN_PEPPER"] in (env["SUPABASE_KEY"], env["SUPABASE_ANON_KEY"]):
         raise AuthConfigError("PIN_PEPPER tidak boleh sama dengan key Supabase.")
+
+
+def check_owner_pin_config():
+    """OWNER PIN mode only: raise AuthConfigError unless the mode is cleanly
+    enabled AND the base config is valid AND OWNER_PIN_PEPPER is present, long
+    enough and distinct from PIN_PEPPER and every Supabase key. Deliberately
+    NOT part of check_config(): a mistake in the OWNER PIN settings closes the
+    OWNER login (fail closed) but must never take PACKER login down."""
+    if not owner_pin_enabled():
+        raise AuthConfigError("Login OWNER dengan PIN belum diaktifkan.")
+    check_config()
+    _owner_pin_pepper()
+
+
+def owner_pin_enabled():
+    """True only when AUTH_OWNER_PIN_ENABLED is explicitly true. Unset / empty /
+    false = off (default). Any other value raises AuthConfigError instead of
+    guessing (fail closed: a typo must not silently pick a login mode)."""
+    raw = os.environ.get(OWNER_PIN_FLAG, "").strip().lower()
+    if raw in _FLAG_FALSE:
+        return False
+    if raw in _FLAG_TRUE:
+        return True
+    raise AuthConfigError(f"{OWNER_PIN_FLAG} tidak valid (pakai true atau false).")
+
+
+def _owner_pin_pepper():
+    """The OWNER PIN pepper, validated EVERY time it is used. There is no
+    default and no fallback: never PIN_PEPPER, never a Supabase key."""
+    pepper = os.environ.get(OWNER_PIN_PEPPER_ENV, "").strip()
+    if not pepper:
+        raise AuthConfigError(f"{OWNER_PIN_PEPPER_ENV} wajib diset saat login OWNER dengan PIN aktif.")
+    if len(pepper) < MIN_PEPPER_LENGTH:
+        raise AuthConfigError(f"{OWNER_PIN_PEPPER_ENV} terlalu pendek (minimal {MIN_PEPPER_LENGTH} karakter acak).")
+    others = [os.environ.get(n, "").strip() for n in ("PIN_PEPPER", "SUPABASE_KEY", "SUPABASE_ANON_KEY")]
+    if pepper in [o for o in others if o]:
+        raise AuthConfigError(f"{OWNER_PIN_PEPPER_ENV} tidak boleh sama dengan PIN_PEPPER atau key Supabase.")
+    return pepper
 
 
 # --------------------------------------------------------------------------
@@ -238,6 +327,27 @@ def derive_pin_secret(code, pin):
     ).hexdigest()
 
 
+_OWNER_USERNAME_RE = re.compile(r"[a-z][a-z0-9_.]{7,31}")
+
+
+def normalize_owner_username(username):
+    return str(username or "").strip().lower()
+
+
+def valid_owner_username(username):
+    return isinstance(username, str) and _OWNER_USERNAME_RE.fullmatch(username) is not None
+
+
+def derive_owner_pin_secret(username, pin):
+    """HMAC-SHA256(OWNER_PIN_PEPPER, "onbie-owner-pin-v1:<username>:<pin>") as
+    64 hex chars. Separate pepper AND separate domain prefix from PACKER, so a
+    PACKER secret can never verify as an OWNER secret or the other way round.
+    `username` must already be normalized (lowercase)."""
+    return hmac.new(
+        _owner_pin_pepper().encode(), f"onbie-owner-pin-v1:{username}:{pin}".encode(), hashlib.sha256
+    ).hexdigest()
+
+
 def _call_rpc(name, params):
     """Call a Postgres function through the service-role data client. Never
     logs params (they contain the derived secret); errors are scrubbed."""
@@ -247,6 +357,55 @@ def _call_rpc(name, params):
     except Exception as e:
         logger.warning("rpc %s failed: %s", name, type(e).__name__)
         raise AuthError("Layanan login tidak tersedia saat ini. Coba lagi nanti.") from None
+
+
+# --------------------------------------------------------------------------
+# OWNER PIN rate limit (in-process; per source and global)
+# --------------------------------------------------------------------------
+_owner_rl = {"pairs": {}}
+_owner_rl_lock = threading.Lock()
+_owner_inflight = threading.BoundedSemaphore(OWNER_RL_MAX_INFLIGHT)
+_OWNER_RL_MESSAGE = "Terlalu banyak percobaan login OWNER. Coba lagi dalam beberapa menit."
+_OWNER_BUSY_MESSAGE = "Server sedang sibuk. Coba lagi sebentar lagi."
+
+
+def _owner_rl_reserve(source, username):
+    """Atomically check the (source, username) limit and take one slot (so
+    concurrent bursts cannot overshoot). Returns a token for
+    _owner_rl_release(); the token is None when the pair is not tracked
+    (memory bound reached - this soft layer then fails open, the Postgres
+    lockout still applies)."""
+    now = _clock()
+    cutoff = now - OWNER_RL_WINDOW_SECONDS
+    key = f"{str(source or 'unknown')[:64]}|{username}"
+    with _owner_rl_lock:
+        pairs = _owner_rl["pairs"]
+        for k in list(pairs):
+            pairs[k] = [t for t in pairs[k] if t > cutoff]
+            if not pairs[k]:
+                del pairs[k]
+        stamps = pairs.get(key)
+        if stamps is None and len(pairs) >= OWNER_RL_MAX_PAIRS:
+            return None
+        stamps = stamps or []
+        if len(stamps) >= OWNER_RL_PAIR_MAX:
+            raise AuthError(_OWNER_RL_MESSAGE)
+        stamps.append(now)
+        pairs[key] = stamps
+    return key, now
+
+
+def _owner_rl_release(token):
+    if token is None:
+        return
+    key, stamp = token
+    with _owner_rl_lock:
+        bucket = _owner_rl["pairs"].get(key)
+        if bucket is not None:
+            if stamp in bucket:
+                bucket.remove(stamp)
+            if not bucket:
+                del _owner_rl["pairs"][key]
 
 
 # --------------------------------------------------------------------------
@@ -281,6 +440,8 @@ def _clear_failures(email):
 def _reset_throttle_for_tests():
     with _failures_lock:
         _failures.clear()
+    with _owner_rl_lock:
+        _owner_rl["pairs"] = {}
 
 
 # --------------------------------------------------------------------------
@@ -330,6 +491,29 @@ def _load_packer(user_id):
     return rows[0] if rows else None
 
 
+def _load_owner_pin(user_id):
+    """Status columns of an OWNER PIN account (never pin_hash), or None. A
+    database failure raises AuthError (fail closed)."""
+    client = _data_client()
+    try:
+        rows = (
+            client.table(OWNER_PIN_TABLE)
+            .select("user_id,username,is_active,session_epoch")
+            .eq("user_id", str(user_id))
+            .execute().data
+        ) or []
+    except Exception as e:
+        logger.warning("owner lookup failed: %s", type(e).__name__)
+        raise AuthError("Tidak dapat memverifikasi akun saat ini (database tidak tersedia).") from e
+    return rows[0] if rows else None
+
+
+def _owner_pin_is_usable(row, epoch):
+    """Same rule as PACKER: active AND same session_epoch (disable / PIN reset
+    bump the epoch and kill every live session)."""
+    return _packer_is_usable(row, epoch)
+
+
 def _packer_is_usable(row, epoch):
     return (
         isinstance(row, dict)
@@ -351,6 +535,9 @@ def _start_session(user_id, kind, label, epoch=0):
         "last_active": now,
         "last_check": now,
     }
+    _session().pop(STEP_UP_GRANT_KEY, None)      # a new login never inherits a grant ...
+    _session().pop(PENDING_OAUTH_KEY, None)      # ... or a pending OAuth authorization
+    _session().pop(TOTP_ENROLL_KEY, None)        # ... or a half-finished TOTP enrolment
     _session()[SESSION_KEY] = session
     return dict(session)
 
@@ -378,6 +565,9 @@ def authenticate(email, password):
     password = str(password or "")
     if not email or not password:
         raise AuthError("Email dan password wajib diisi.")
+    if owner_pin_enabled():
+        # No silent fallback: with OWNER PIN mode on, the email/password path is closed.
+        raise AuthError("Login OWNER dengan email dinonaktifkan. Gunakan username dan PIN.")
     check_config()
     _throttle_check(email)
 
@@ -409,6 +599,59 @@ def authenticate(email, password):
 
     _clear_failures(email)
     return _start_session(user_id, KIND_OWNER, profile.get("email") or email)
+
+
+_OWNER_PIN_ERROR = (
+    "Username atau PIN salah, atau akun tidak dapat dipakai saat ini. "
+    "Jika berlanjut, hubungi OWNER lain."
+)
+
+
+def authenticate_owner_pin(username, pin, source=None):
+    """OWNER login (username + 6-digit PIN), only while AUTH_OWNER_PIN_ENABLED.
+
+    The decision - including lockout counting - is made atomically by Postgres
+    (owner_login). Wrong PIN, unknown username, locked and disabled accounts
+    ALL give the same generic message (no account enumeration). `source` is the
+    caller's network identity for the (source, username) soft limit (see
+    _login_source); None / unknown share one bucket per username. Any unexpected response
+    is a failure (fail closed)."""
+    if not owner_pin_enabled():
+        raise AuthError("Login OWNER dengan PIN belum diaktifkan.")
+    check_owner_pin_config()             # pepper mandatory + sane; raises AuthConfigError otherwise (fail closed)
+    username = normalize_owner_username(username)
+    pin = str(pin or "").strip()
+    if not valid_owner_username(username) or not valid_pin(pin):
+        raise AuthError(_OWNER_PIN_ERROR)          # same text as a wrong PIN; nothing is sent anywhere
+    secret = derive_owner_pin_secret(username, pin)
+    pin = None
+
+    token = _owner_rl_reserve(source, username)   # AuthError if this (source, username) pair is over its limit
+    if not _owner_inflight.acquire(blocking=False):
+        _owner_rl_release(token)                  # "busy" is not a failed attempt
+        raise AuthError(_OWNER_BUSY_MESSAGE)
+    try:
+        result = _call_rpc("owner_login", {"p_username": username, "p_secret": secret})
+    except AuthError:
+        _owner_rl_release(token)                  # an outage is not the user's failed attempt
+        raise
+    finally:
+        _owner_inflight.release()
+    status = result.get("status") if isinstance(result, dict) else None
+
+    if (
+        status == "ok"
+        and isinstance(result.get("user_id"), str) and result["user_id"]
+        and result.get("username") == username
+        and isinstance(result.get("session_epoch"), int) and not isinstance(result.get("session_epoch"), bool)
+    ):
+        _owner_rl_release(token)                  # successes do not count against the limit
+        return _start_session(result["user_id"], KIND_OWNER_PIN, username, result["session_epoch"])
+    if status in ("invalid", "locked", "inactive"):
+        raise AuthError(_OWNER_PIN_ERROR)         # slot stays used; message identical for all three
+    _owner_rl_release(token)
+    logger.warning("owner_login returned an unexpected response")
+    raise AuthError("Layanan login tidak tersedia saat ini. Coba lagi nanti.")
 
 
 _PIN_ERROR_FORMAT = "ID harus 2 digit dan PIN harus 6 digit."
@@ -462,6 +705,9 @@ def logout(clear_all=False):
         s.clear()
     else:
         s.pop(SESSION_KEY, None)
+        s.pop(STEP_UP_GRANT_KEY, None)
+        s.pop(PENDING_OAUTH_KEY, None)
+        s.pop(TOTP_ENROLL_KEY, None)
 
 
 def _session_is_well_formed(sess):
@@ -476,13 +722,16 @@ def _session_is_well_formed(sess):
     )
 
 
-def current_user(touch=False):
+def current_user(touch=False, fresh=False):
     """The validated logged-in user (dict) or None.
 
     None = not logged in / expired / disabled / tampered (the stored session
     is dropped). Raises AuthError if the account status cannot be verified
     right now (database down): callers must treat that as 'not allowed',
-    never as 'allowed'."""
+    never as 'allowed'.
+
+    fresh=True ignores the 60 s revalidation interval and re-reads the account
+    NOW (role / active flag / session_epoch); used before destructive actions."""
     s = _session()
     sess = s.get(SESSION_KEY)
     if sess is None:
@@ -491,14 +740,24 @@ def current_user(touch=False):
         s.pop(SESSION_KEY, None)
         return None
 
+    if sess["kind"] in (KIND_OWNER, KIND_OWNER_PIN):
+        # A session minted under the other OWNER login mode never survives a mode switch
+        # (turning the flag on, or rolling it back, forces a fresh login). Raises AuthConfigError
+        # on an invalid flag value: fail closed. PACKER sessions never read the flag.
+        if (sess["kind"] == KIND_OWNER_PIN) != owner_pin_enabled():
+            s.pop(SESSION_KEY, None)
+            return None
+
     now = _clock()
     if now - sess["login_at"] > MAX_SESSION_SECONDS or now - sess["last_active"] > IDLE_TIMEOUT_SECONDS:
         s.pop(SESSION_KEY, None)
         return None
 
-    if now - sess["last_check"] >= REVALIDATE_SECONDS:
+    if fresh or now - sess["last_check"] >= REVALIDATE_SECONDS:
         if sess["kind"] == KIND_OWNER:
             usable = _profile_is_usable(_load_profile(sess["user_id"]))
+        elif sess["kind"] == KIND_OWNER_PIN:
+            usable = _owner_pin_is_usable(_load_owner_pin(sess["user_id"]), sess["epoch"])
         else:
             # disable / PIN reset bump session_epoch -> every live session dies here
             usable = _packer_is_usable(_load_packer(sess["user_id"]), sess["epoch"])
@@ -515,20 +774,42 @@ def current_user(touch=False):
     return dict(sess)
 
 
-def require_role(*roles, touch=True):
+def require_role(*roles, touch=True, fresh=False):
     """Server-side authorization check. Returns the user dict, or raises
     NotAuthenticated / PermissionDenied (both AuthError). Call this inside
     every privileged function. No roles given = any logged-in user."""
     for r in roles:
         if r not in VALID_ROLES:
             raise ValueError(f"unknown role: {r!r}")
-    user = current_user(touch=touch)
+    user = current_user(touch=touch, fresh=fresh)
     if user is None:
         raise NotAuthenticated("Sesi login tidak valid atau sudah berakhir. Silakan login ulang.")
     allowed = roles or VALID_ROLES
     if user["role"] not in allowed:
         raise PermissionDenied("Akses ditolak: fitur ini hanya untuk " + " / ".join(allowed) + ".")
     return user
+
+
+def require_step_up(user):
+    """Spend the OWNER's step-up grant (Supabase Auth password + TOTP, see step_up.py)
+    for ONE sensitive action. Raises StepUpRequired unless a valid single-use grant
+    exists; fails closed on any error. `user` is the freshly revalidated session."""
+    import step_up
+    step_up.consume_step_up(user)
+
+
+def oauth_authorize(provider, code=None, shop_id=None):
+    """Shopee / TikTok callback gate: returns the (code, shop_id) to exchange now, or
+    raises OAuthAwaitingStepUp / AuthError (see step_up.oauth_authorize). Legacy OWNER
+    sessions pass through unchanged."""
+    import step_up
+    return step_up.oauth_authorize(provider, code, shop_id)
+
+
+def oauth_pending(provider):
+    """True while an OAuth authorization of this provider waits for step-up (cheap)."""
+    import step_up
+    return step_up.has_pending_oauth(provider)
 
 
 def is_owner():
@@ -541,12 +822,44 @@ def is_owner():
     return bool(user) and user["role"] == ROLE_OWNER
 
 
+def is_owner_pin_session():
+    """UI helper (hiding controls): the current session is an OWNER PIN session."""
+    try:
+        user = current_user(touch=False)
+    except AuthError:
+        return False
+    return bool(user) and user["role"] == ROLE_OWNER and user.get("kind") == KIND_OWNER_PIN
+
+
 # --------------------------------------------------------------------------
 # Streamlit UI helpers
 # --------------------------------------------------------------------------
+def _login_source(st):
+    """Network identity for the OWNER PIN soft limit.
+
+    DEFAULT: "unknown" - X-Forwarded-For is NOT trusted. Whether Streamlit
+    Community Cloud appends the real client IP, adds a trailing internal proxy
+    hop, or passes client-supplied values through is unverified, and a wrong
+    guess either lets an attacker mint fresh sources or lumps everybody into one.
+    Only when OWNER_RL_TRUST_FORWARDED is explicitly true (after verifying the
+    header in staging) is the LAST X-Forwarded-For entry used (the one appended
+    by the nearest proxy; earlier entries are client-controlled)."""
+    if os.environ.get(OWNER_RL_TRUST_ENV, "").strip().lower() not in _FLAG_TRUE:
+        return "unknown"
+    try:
+        parts = [p.strip() for p in str(st.context.headers.get("X-Forwarded-For", "")).split(",") if p.strip()]
+        return parts[-1] if parts else "unknown"
+    except Exception:
+        return "unknown"
+
+
 def _render_login(st):
     st.subheader("🔐 Login")
-    tab_packer, tab_owner = st.tabs(["PACKER (ID + PIN)", "OWNER (email)"])
+    try:
+        owner_pin, owner_mode_error = owner_pin_enabled(), None
+    except AuthConfigError as e:        # invalid flag value: the OWNER tab is closed, PACKER login is not affected
+        owner_pin, owner_mode_error = False, str(e)
+    tab_packer, tab_owner = st.tabs(["PACKER (ID + PIN)", "OWNER (username + PIN)" if owner_pin else "OWNER (email)"])
 
     with tab_packer:
         with st.form("auth_pin_form"):
@@ -562,6 +875,22 @@ def _render_login(st):
                 st.rerun()
 
     with tab_owner:
+        if owner_mode_error:
+            st.error(f"❌ {owner_mode_error}")
+            return
+        if owner_pin:
+            with st.form("auth_owner_pin_form"):
+                username = st.text_input("Username OWNER")
+                owner_pin_value = st.text_input("PIN (6 digit)", type="password", max_chars=6, key="auth_owner_pin_value")
+                submitted_owner_pin = st.form_submit_button("Masuk sebagai OWNER")
+            if submitted_owner_pin:
+                try:
+                    authenticate_owner_pin(username, owner_pin_value, source=_login_source(st))
+                except AuthError as e:
+                    st.error(f"❌ {e}")
+                else:
+                    st.rerun()
+            return
         with st.form("auth_login_form"):
             email = st.text_input("Email")
             password = st.text_input("Password", type="password")

@@ -98,6 +98,7 @@ _inject_supabase_secrets()
 # re-run this top-level gate.
 import auth_guard
 import account_admin
+import owner_security_ui
 auth_guard.bridge_secrets()
 _auth_user = auth_guard.gate()
 
@@ -144,11 +145,17 @@ def _handle_shopee_oauth():
     code = params.get("code", "")
     shop_id_str = params.get("shop_id", "")
 
-    if code or shop_id_str:
+    if code or shop_id_str or auth_guard.oauth_pending("shopee"):
         # Saving Shopee tokens is an OWNER-only action. Drop the one-time
         # code from the URL either way so it can't be replayed.
+        # OWNER PIN sessions: the code waits server-side (<= 5 min) until a
+        # single-use step-up grant exists; legacy OWNER sessions pass straight through.
         try:
-            auth_guard.require_role(auth_guard.ROLE_OWNER)
+            code, shop_id_str = auth_guard.oauth_authorize("shopee", code, shop_id_str)
+        except auth_guard.OAuthAwaitingStepUp as _wait:
+            st.query_params.clear()
+            st.info(f"🔐 {_wait}")
+            return
         except auth_guard.AuthError as _auth_e:
             st.query_params.clear()
             st.error(f"❌ Koneksi Shopee ditolak: {_auth_e} Hanya OWNER yang boleh menghubungkan Shopee.")
@@ -868,6 +875,11 @@ with st.sidebar:
     if _is_owner:
         with st.expander("👥 Kelola Akun PACKER"):
             account_admin.render_owner_panel()
+
+        # OWNER PIN sessions only (renders nothing for legacy OWNER / PACKER): step-up, TOTP enrolment, recovery codes.
+        if auth_guard.is_owner_pin_session():
+            with st.expander("🔐 Keamanan OWNER", expanded=owner_security_ui.needs_attention()):
+                owner_security_ui.render_owner_security_panel(st)
 
 CANCELLED_KEYWORDS = ["batal", "cancel"]
 # Only orders whose status CONTAINS this phrase may be packed
