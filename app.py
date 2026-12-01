@@ -69,6 +69,22 @@ def _inject_shopee_secrets():
 
 _inject_shopee_secrets()
 
+
+# ---- Shopee OAuth redirect base URL ----
+# Production default is unchanged. A separate (staging) deployment sets the optional secret
+# APP_BASE_URL to its OWN https URL so the authorization code never returns to production.
+# An invalid value raises ValueError (callers already show it) instead of silently using production.
+_PRODUCTION_BASE_URL = "https://onbie-packing.streamlit.app"
+
+def _app_base_url():
+    try:
+        value = str(st.secrets["APP_BASE_URL"]).strip().rstrip("/")
+    except KeyError:
+        return _PRODUCTION_BASE_URL
+    if not value.startswith("https://") or len(value) <= len("https://") or any(c.isspace() for c in value):
+        raise ValueError("APP_BASE_URL harus berupa URL https:// tanpa spasi.")
+    return value
+
 # ---- Inject Supabase secrets into os.environ ----
 # Same bridge pattern as _inject_shopee_secrets() above. shopee_auth.py's
 # Supabase persistence layer (_get_supabase_client()) reads SUPABASE_URL /
@@ -748,7 +764,7 @@ with st.sidebar:
             if _is_owner and st.button(f"🔄 Reconnect {_what}", key=f"btn_reconnect_shopee_{_shop_id}"):
                 try:
                     # Redirect URL must match exactly what is registered in Shopee Open Platform.
-                    _redirect_url = "https://onbie-packing.streamlit.app"
+                    _redirect_url = _app_base_url()
                     _auth_url = _shopee_auth.generate_auth_url(_redirect_url)
                     st.link_button(f"🔄 Klik di sini untuk reconnect ke {_what}", _auth_url)
                 except ValueError as e:
@@ -760,7 +776,7 @@ with st.sidebar:
             if _is_owner and st.button(f"🟠 Connect {_what}", key=f"btn_connect_shopee_{_shop_id}"):
                 try:
                     # Redirect URL must match exactly what is registered in Shopee Open Platform.
-                    _redirect_url = "https://onbie-packing.streamlit.app"
+                    _redirect_url = _app_base_url()
                     _auth_url = _shopee_auth.generate_auth_url(_redirect_url)
                     st.link_button(f"🟠 Klik di sini untuk connect ke {_what}", _auth_url)
                 except ValueError as e:

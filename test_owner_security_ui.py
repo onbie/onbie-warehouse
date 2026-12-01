@@ -316,6 +316,26 @@ def test_an_unrenderable_qr_falls_back_to_the_manual_key_only(env):
     assert not [1 for k, *_ in st.out if k == "image"] and "QR tidak dapat ditampilkan" in st.text() and tte.SECRET in st.kinds("code")
 
 
+def test_shopee_redirect_url_defaults_to_production_and_staging_can_override_it():
+    import ast
+    src = open(os.path.join(REPO, "app.py"), encoding="utf-8").read()
+    tree = ast.parse(src)
+    keep = [n for n in tree.body if (isinstance(n, ast.FunctionDef) and n.name == "_app_base_url")
+            or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_PRODUCTION_BASE_URL")]
+    assert len(keep) == 2
+
+    def run(secrets):
+        ns = {"st": types.SimpleNamespace(secrets=secrets)}
+        exec(compile(ast.Module(keep, []), "app.py", "exec"), ns)
+        return ns["_app_base_url"]()
+    assert run({}) == "https://onbie-packing.streamlit.app"                              # production unchanged
+    assert run({"APP_BASE_URL": " https://onbie-packing-staging.streamlit.app/ "}) == "https://onbie-packing-staging.streamlit.app"
+    for bad in ("http://x.streamlit.app", "https://", "onbie.streamlit.app", "https://a b.app", ""):
+        raises(ValueError, run, {"APP_BASE_URL": bad})
+    assert src.count("= _app_base_url()") == 2 and 'onbie-packing.streamlit.app"' in src
+    assert src.count("onbie-packing.streamlit.app") == 1                                  # only the default constant remains
+
+
 def test_app_and_tiktok_page_wire_the_ui_without_replacing_anything():
     app = open(os.path.join(REPO, "app.py"), encoding="utf-8").read()
     assert "owner_security_ui.render_owner_security_panel(st)" in app and "auth_guard.is_owner_pin_session()" in app

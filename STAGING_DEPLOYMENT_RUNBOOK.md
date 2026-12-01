@@ -33,6 +33,8 @@ this). PART 3 additionally trims `service_role` on `profiles` to SELECT only (th
 | `OWNER_PIN_PEPPER` | when the flag is on | ≥ 32 random chars, **different from `PIN_PEPPER` and from both Supabase keys** |
 | `AUTH_OWNER_PIN_ENABLED` | optional | `"true"` to enable OWNER username+PIN login. Unset/`false` = legacy OWNER (Supabase email+password) and **no step-up/TOTP UI**. Any other value stops the app (fail closed). |
 | `OWNER_RL_TRUST_FORWARDED` | optional | leave unset (X-Forwarded-For is not trusted on Streamlit Cloud) |
+| `APP_BASE_URL` | staging: yes if Shopee is configured | the staging app's own `https://…streamlit.app` URL (no trailing slash). Used as the Shopee OAuth redirect. Unset = production URL (production behaviour unchanged), so **a staging app that has Shopee secrets must set it**. |
+| `SHOPEE_PARTNER_ID`, `SHOPEE_PARTNER_KEY`, `TIKTOK_APP_KEY`, `TIKTOK_APP_SECRET`, `TIKTOK_AUTH_URL` | **leave unset on staging by default** | The app then runs normally and Connect shows a configuration error. Set them only to test OAuth step-up, and only after the staging redirect URL is registered in Shopee Open Platform / TikTok Partner Center; never reuse the production tokens. |
 
 Generate peppers (do not reuse, do not commit): `python3 -c "import secrets;print(secrets.token_hex(32))"`.
 Rotating `OWNER_PIN_PEPPER` invalidates every OWNER PIN **and** every recovery code.
@@ -144,7 +146,11 @@ Needs `OWNER_PIN_PEPPER` (same value as in the staging secrets). The SQL only ev
 
 ## 6. Deploy the staging app and bootstrap the first TOTP factor
 
-1. Deploy the application files to the **staging** app only (separate Streamlit app + the staging secrets from §2, `AUTH_OWNER_PIN_ENABLED = "true"`). Do **not** deploy to `onbie-packing.streamlit.app`.
+1. Create the **separate** staging app (Streamlit Community Cloud → *Create app* → *Deploy a public app from GitHub*, or your private-repo option):
+   repository `onbie/onbie-warehouse`, branch **`feature/auth-owner-packer`** (never `main`), main file path **`app.py`**,
+   custom subdomain e.g. `onbie-packing-staging` (must differ from `onbie-packing`). *Advanced settings* → Python version
+   as production, and paste the staging secrets (§2, TOML) into *Secrets*. Deploy. Do **not** touch, reboot or redeploy `onbie-packing.streamlit.app`.
+   Streamlit redeploys the staging app on every push to that branch; the production app keeps following `main`.
 2. Open the OWNER bootstrap window for each OWNER (SQL Editor, 5–60 minutes; ends that OWNER's live sessions):
    ```sql
    select public.owner_break_glass_open_totp_enrollment('first.owner', 30);
