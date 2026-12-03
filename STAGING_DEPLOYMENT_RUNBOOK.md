@@ -148,7 +148,7 @@ Needs `OWNER_PIN_PEPPER` (same value as in the staging secrets). The SQL only ev
 
 1. Create the **separate** staging app (Streamlit Community Cloud → *Create app* → *Deploy a public app from GitHub*, or your private-repo option):
    repository `onbie/onbie-warehouse`, branch **`feature/auth-owner-packer`** (never `main`), main file path **`app.py`**,
-   custom subdomain e.g. `onbie-packing-staging` (must differ from `onbie-packing`). *Advanced settings* → Python version
+   custom subdomain `onbie-packing-lab` (must differ from `onbie-packing`). *Advanced settings* → Python version
    as production, and paste the staging secrets (§2, TOML) into *Secrets*. Deploy. Do **not** touch, reboot or redeploy `onbie-packing.streamlit.app`.
    Streamlit redeploys the staging app on every push to that branch; the production app keeps following `main`.
 2. Open the OWNER bootstrap window for each OWNER (SQL Editor, 5–60 minutes; ends that OWNER's live sessions):
@@ -168,7 +168,17 @@ Needs `OWNER_PIN_PEPPER` (same value as in the staging secrets). The SQL only ev
 ## 7. Staging test checklist (real Supabase) — report each result
 
 1. PACKER login/packing unchanged (flag on and off).
-2. Flag off: legacy OWNER login works and **no** security panel/step-up appears.
+2. Flag off (`AUTH_OWNER_PIN_ENABLED = "false"`, the initial state): legacy OWNER login works and **no** security panel/step-up appears.
+   Legacy login (`auth_guard.authenticate`) signs in with Supabase Auth email + password and then requires a **`public.profiles` row**
+   for that Auth user with `role = 'OWNER'` and `is_active = true` (`_load_profile` / `_profile_is_usable`); without it the login is refused.
+   `owner_bootstrap` does **not** create this row, and the app only has SELECT on `profiles`, so insert it by hand
+   (SQL Editor, **staging project only**; it runs as `postgres`). Use one of the two Auth users from §3 (UUID from Authentication → Users) and that user's email:
+   ```sql
+   insert into public.profiles (user_id, email, role, is_active)
+   values ('<auth user uuid>', '<that user''s email>', 'OWNER', true);
+   ```
+   (Same statement as the commented STEP 4 in `supabase_staging_setup.sql`; `user_id` references `auth.users`, so the Auth user must exist first.)
+   Then log in on the OWNER (email) tab. Switch the flag to `"true"` only afterwards (§6 step 2 onwards); while it is on, the email login is closed and this row is unused.
 3. Wrong PIN ×5 → 5-minute lock; unlock by the other OWNER; PACKER unaffected.
 4. Enrolment without an open window is refused (UI says it was not opened; no Auth call made).
 5. Enrolment: QR renders (**[STAGING CHECK]** the QR value Supabase returns — raw `<svg>` or `data:` URL — and that `st.image` displays it; otherwise only the manual key is shown), code verifies, factor registered; QR/key not shown again after a rerun.
